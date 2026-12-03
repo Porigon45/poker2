@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101b28">
+  <title>Poker Room — 対戦と振り返り</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a href="/" class="brand"><span class="brand-mark">♠</span><span>Poker Room<small>対戦と振り返り</small></span></a>
+    <nav aria-label="練習メニュー">
+      <button id="drill-open" class="quiet">計算練習</button>
+      <button id="glossary-open" class="quiet">用語集</button>
+      <button id="saved-open" class="quiet">保存ハンド <span id="saved-count">0</span></button>
+    </nav>
+    <span class="free-tag">API不使用・利用料 ¥0</span>
+  </header>
+  <main>
+    <div class="workspace-heading"><div><p class="eyebrow">YOUR PRACTICE TABLE</p><h1>まずは、打ってみる。</h1></div><div class="session-stats" id="stats"></div></div>
+    <div id="error" role="alert" hidden></div>
+    <div class="workspace">
+      <section class="play-panel" aria-label="ポーカーテーブル">
+        <div class="table-toolbar"><div><span id="hand-label">NO LIMIT HOLD’EM</span><span class="separator">/</span><span id="street-label">SB 1 · BB 2</span></div><button id="new-open" class="quiet compact">卓を設定</button></div>
+        <div class="table-wrap" id="table-wrap"><div class="felt"></div><div class="table-inner-line"></div><div id="seats"></div><div id="center"></div></div>
+        <section id="action-panel" aria-label="あなたのアクション"></section>
+        <div class="bottom-note"><span>仮想チップのみ・レーキなし</span><button id="hints-toggle" class="text-button" aria-pressed="false">判断のヒントを表示</button></div>
+        <div id="hints" class="hint-box" hidden></div>
+      </section>
+      <aside class="review-panel" aria-label="アクションと振り返り">
+        <div class="review-heading"><div><p class="eyebrow">HAND JOURNAL</p><h2>ハンドの記録</h2></div><span class="small-badge" id="review-status">待機中</span></div>
+        <p class="panel-intro" id="review-intro">対戦中は履歴だけ。ハンド終了後に、相手の行動を選んで判断記録を読めます。</p>
+        <div id="history" class="history"></div>
+        <div id="decision" class="decision"></div>
+      </aside>
+    </div>
+    <p class="footnote">相手は性格の異なるルールベースのボットです。判断記録と参考勝率は近似で、GTOの正解や成績評価ではありません。</p>
+  </main>
+  <dialog id="settings-dialog"><div class="dialog-heading"><h2>練習する卓</h2><button class="icon-button close-dialog" aria-label="閉じる">×</button></div>
+    <p>全員100BB（200点）から開始。BTNは毎ハンド移動します。</p>
+    <label for="seat-count">人数</label><select id="seat-count"><option value="6">6人卓 — 席順と参加ハンドを練習</option><option value="2">2人卓 — 多くの場面を経験</option></select>
+    <div class="notice">新しい卓を開始すると、進行中のハンドと持ちチップはリセットされます。保存済みハンドは残ります。</div>
+    <button id="start" class="primary full">この卓で始める</button>
+  </dialog>
+  <dialog id="glossary-dialog"><div class="dialog-heading"><h2>卓で使う言葉</h2><button class="icon-button close-dialog" aria-label="閉じる">×</button></div><dl id="glossary"></dl></dialog>
+  <dialog id="saved-dialog" class="wide-dialog"><div class="dialog-heading"><h2>保存したハンド</h2><button class="icon-button close-dialog" aria-label="閉じる">×</button></div><p>このブラウザー内に保存されます。外部への送信・同期はありません。</p><div id="saved-list"></div><div id="saved-detail"></div><button id="export-saved" class="secondary">JSONで書き出す</button></dialog>
+  <dialog id="drill-dialog"><div class="dialog-heading"><h2>1分の計算練習</h2><button class="icon-button close-dialog" aria-label="閉じる">×</button></div><p class="eyebrow" id="drill-kind"></p><p id="drill-question" class="drill-question"></p><form id="drill-form"><label for="drill-answer">答え（％）</label><div class="answer-row"><input id="drill-answer" type="number" min="0" max="100" step="0.1" required autocomplete="off"><button class="primary" type="submit">答え合わせ</button></div></form><div id="drill-result" aria-live="polite"></div><button id="drill-next" class="secondary full">次の問題</button></dialog>
+  <div id="busy" class="busy" role="status" hidden>相手が判断しています…</div>
+</body>
+</html>

@@ -1,7 +1,7 @@
 [project]
 name = "poker2"
 version = "0.1.0"
-description = "Add your description here"
+description = "Local, API-free poker practice with transparent opponents and hand review"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
