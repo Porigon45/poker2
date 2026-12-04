@@ -11,6 +11,69 @@ function loadLocal() {
   return {saved: [], stats: {hands: 0, net: 0}, seen: [], run: crypto.randomUUID()};
 }
 let local = loadLocal(), game = null, busy = false, selected = -1, hints = false, savedId = null, drill;
+local.practiceStats ||= {hands:0, net:0};
+$('postflop-only').checked = !!local.postflop;
+const practiceMode = () => local.postflop ? 'postflop' : 'normal';
+const seatLabel = (g, i) => `${g.players[i]?.position || '?'}${i === 0 ? '（あなた）' : ''}`;
+let playbackStep = null, skipRequested = false, releaseWait = null;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+if (![0, 300, 650, 1000].includes(local.speed)) local.speed = 650;
+$('playback-speed').value = String(local.speed);
+function pausePlayback(milliseconds) {
+  if (!milliseconds || skipRequested) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(finish, milliseconds);
+    function finish() { clearTimeout(timer); releaseWait = null; resolve(); }
+    releaseWait = finish;
+  });
+}
+function animateStep(step, previous) {
+  if (reducedMotion.matches || !local.speed) return;
+  const duration = Math.min(420, local.speed);
+  if (step.kind === 'action') {
+    const seat = document.querySelector(`.seat-${step.seat}`);
+    seat?.querySelector('.seat-info')?.animate([
+      {boxShadow:'0 0 0 0 rgba(139,228,196,.7)'},
+      {boxShadow:'0 0 0 8px rgba(139,228,196,0)'},
+    ], {duration});
+    if (step.entry.action === 'フォールド') seat?.querySelector('.hole')?.animate([
+      {transform:'translateY(0)',opacity:1}, {transform:'translateY(12px)',opacity:.2},
+    ], {duration,fill:'forwards'});
+    if (step.entry.amount > 0 && seat) {
+      const table = $('table-wrap'), origin = seat.getBoundingClientRect();
+      const bounds = table.getBoundingClientRect(), destination = document.querySelector('.pot-value').getBoundingClientRect();
+      const chip = document.createElement('span');
+      chip.className = 'chip-flight'; chip.textContent = step.entry.amount; chip.setAttribute('aria-hidden','true');
+      table.append(chip);
+      const effect = chip.animate([
+        {transform:`translate(${origin.x + origin.width/2 - bounds.x - 15}px,${origin.y + origin.height/2 - bounds.y}px)`,opacity:1},
+        {transform:`translate(${destination.x + destination.width/2 - bounds.x - 15}px,${destination.y - bounds.y}px)`,opacity:0},
+      ], {duration,easing:'ease-out',fill:'forwards'});
+      effect.finished.then(() => chip.remove()).catch(() => chip.remove());
+    }
+  } else {
+    const cards = step.kind === 'deal' ? document.querySelectorAll('.hole .card') : document.querySelectorAll('.board .card');
+    cards.forEach((el, i) => {
+      if (step.kind === 'board' && i < step.fromCard) return;
+      if (step.kind === 'board' && i >= game.board.length) return;
+      el.animate([{transform:'translateY(-14px)',opacity:0},{transform:'translateY(0)',opacity:1}],
+        {duration,delay:step.kind === 'deal' ? i*18 : (i-step.fromCard)*65,fill:'both'});
+    });
+  }
+}
+async function presentFrames(previous, frames) {
+  const steps = PokerPlayback.buildSteps(previous, frames);
+  skipRequested = false;
+  $('skip-playback').hidden = steps.length < 2 || !local.speed;
+  for (const step of steps) {
+    if (skipRequested || !local.speed) break;
+    playbackStep = step; game = step.game; selected = -1;
+    render(); animateStep(step, previous);
+    await pausePlayback(local.speed * (step.kind === 'board' ? 1.25 : 1));
+    previous = step.game;
+  }
+  playbackStep = null; $('skip-playback').hidden = true;
+}
 function persist() {
   try { localStorage.setItem(STORE, JSON.stringify(local)); }
   catch { showError('ブラウザーに保存できません。保存ハンドをJSONで書き出すか、ブラウザーの保存設定を確認してください。'); }
@@ -24,7 +87,9 @@ function card(c, back = false) {
   return `<span class="card ${suit === 1 || suit === 2 ? 'red' : ''}" aria-label="${cardText(c)}">${RANKS[c % 13]}<small>${SUITS[suit]}</small></span>`;
 }
 function updateStats() {
-  $('stats').innerHTML = `<div class="stat"><span>終了ハンド</span><strong>${Number(local.stats.hands) || 0}</strong></div><div class="stat"><span>累計の増減</span><strong class="${local.stats.net >= 0 ? 'positive' : 'negative'}">${signed(Number(local.stats.net) || 0)} <small>点</small></strong></div>`;
+  const stats = game?.practice_mode === 'postflop' ? local.practiceStats : local.stats;
+  $('stats').setAttribute('aria-label', game?.practice_mode === 'postflop' ? 'フロップ練習の成績' : '通常対戦の成績');
+  $('stats').innerHTML = `<div class="stat"><span>${game?.practice_mode === 'postflop' ? 'フロップ練習' : '終了ハンド'}</span><strong>${Number(stats.hands) || 0}</strong></div><div class="stat"><span>累計の増減</span><strong class="${stats.net >= 0 ? 'positive' : 'negative'}">${signed(Number(stats.net) || 0)} <small>点</small></strong></div>`;
   $('saved-count').textContent = local.saved.length;
 }
 async function api(path, data) {
@@ -36,51 +101,73 @@ async function api(path, data) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || '操作に失敗しました');
     if (path === '/api/new') { local.run = crypto.randomUUID(); persist(); }
+    $('busy').hidden = true;
+    if (result.frames?.length) await presentFrames(path === '/api/new' || path === '/api/next' ? null : game, result.frames);
     game = result.game; selected = -1;
     if (game?.done) {
       const key = `${local.run}:${game.hand_number}`;
       if (!local.seen.includes(key)) {
         local.seen.push(key); local.seen = local.seen.slice(-500);
-        local.stats.hands += 1; local.stats.net += game.hero_net; persist();
+        const stats = game.practice_mode === 'postflop' ? local.practiceStats : local.stats;
+        stats.hands += 1; stats.net += game.hero_net; persist();
       }
     }
   } catch (err) { showError(err.message || 'サーバーに接続できません。起動しているか確認してください。'); }
-  finally { busy = false; $('busy').hidden = true; $('start').disabled = false; $('new-open').disabled = false; render(); }
+  finally { busy = false; playbackStep = null; $('busy').hidden = true; $('skip-playback').hidden = true; $('start').disabled = false; $('new-open').disabled = false; render(); }
+}
+function renderMode() {
+  const current = game?.practice_mode === 'postflop';
+  const changed = game && current !== !!local.postflop;
+  const note = $('mode-note');
+  note.hidden = !current && !local.postflop && !changed;
+  note.textContent = changed
+    ? `次のハンドから${local.postflop ? 'フロップ練習' : '通常対戦'}・100BBで開始します。`
+    : current ? 'フロップ練習 · 毎回100BB · プリフロップは自動（履歴で確認できます）'
+    : 'フロップ練習 · 参加した局面から開始 · 毎回100BB';
 }
 function render() {
   updateStats();
+  renderMode();
   $('table-wrap').classList.toggle('two-player', game?.players.length === 2);
+  $('table-wrap').classList.toggle('hand-complete', !!game?.done);
   if (!game) {
     $('hand-label').textContent = 'NO LIMIT HOLD’EM'; $('street-label').textContent = 'SB 1 · BB 2';
     $('seats').innerHTML = '';
-    $('center').innerHTML = '<div class="welcome"><h2>ここは、練習するための卓。</h2><p>相手の動きを見て、選んで、振り返る。<br>何ハンドでも、追加料金なし。</p><button class="primary" id="welcome-start">6人卓で始める</button></div>';
-    $('welcome-start').onclick = () => api('/api/new', {seats:6});
-    $('action-panel').innerHTML = '<div class="action-title"><strong>100BBからスタート</strong><span>すべて仮想チップです</span></div><p class="result-subtitle">まずは普段どおりにプレイ。ハンドが終わったら、相手の行動にどんな狙いがあったか読んでみましょう。</p><p class="action-helper">2人卓は「卓を設定」から選べます。外部APIへの接続や支払いはありません。</p>';
+    $('center').innerHTML = '<div class="welcome"><p>6人卓 / 100BB</p><button class="primary" id="welcome-start">対戦を始める</button></div>';
+    $('welcome-start').onclick = () => api('/api/new', {seats:6, practice_mode:practiceMode()});
+    $('action-panel').innerHTML = '<p class="result-subtitle">SB 1点 / BB 2点。2人卓は「卓を設定」から。</p>';
   } else {
     $('hand-label').textContent = `HAND ${String(game.hand_number).padStart(3, '0')}`;
     $('street-label').textContent = game.done ? 'ハンド終了' : game.street;
-    $('seats').innerHTML = game.players.map((p, i) => `<div class="seat seat-${i} ${p.folded ? 'folded' : ''} ${game.actor === i ? 'active' : ''}"><div class="hole">${p.hole.length ? p.hole.map(c => card(c)).join('') : card(undefined, true).repeat(2)}</div><div class="seat-info"><div class="seat-name">${esc(p.name)} <span class="position">${esc(p.position)}</span></div><div class="stack">${p.stack.toLocaleString()}<small>${(p.stack / 2).toFixed(p.stack % 2 ? 1 : 0)}BB</small></div><div class="seat-style">${esc(p.style)}</div></div><div class="seat-action">${esc(p.last_action || '　')}</div></div>`).join('');
+    $('seats').innerHTML = game.players.map((p, i) => `<div class="seat seat-${i} ${p.folded ? 'folded' : ''} ${!busy && game.actor === i ? 'active' : ''} ${playbackStep?.seat === i ? 'acting' : ''}"><div class="hole">${p.hole.length ? p.hole.map(c => card(c)).join('') : card(undefined, true).repeat(2)}</div><div class="seat-info"><div class="seat-name"><span class="position">${esc(p.position)}</span>${i === 0 ? '<span class="hero-label">あなた</span>' : ''}</div><div class="stack">${p.stack.toLocaleString()}<small>${(p.stack / 2).toFixed(p.stack % 2 ? 1 : 0)}BB</small></div><div class="seat-style">${esc(p.style)}</div></div><div class="seat-action">${esc(p.last_action || '　')}</div></div>`).join('');
     const shownPot = game.done ? game.payouts.filter(p => p.kind !== '未コール分の返却').reduce((sum,p) => sum + p.amount, 0) : game.pot;
     $('center').innerHTML = `<div class="pot-label">${game.done ? '確定ポット' : 'POT'}</div><div class="pot-value">${shownPot.toLocaleString()} <small>点 · ${shownPot / 2}BB</small></div><div class="board">${Array.from({length:5}, (_, i) => card(game.board[i])).join('')}</div>`;
     renderActions();
   }
   renderHistory(); renderHints();
+  $('playback-label').textContent = playbackStep?.label || (busy ? '進行中' : game?.done ? 'ハンド終了' : game ? 'あなたの番' : '待機中');
+  $('playback-label').classList.toggle('showing-action', !!playbackStep);
+  document.querySelectorAll('#action-panel button, #welcome-start, #new-open, #start').forEach(b => { if (busy) b.disabled = true; });
 }
 function renderActions() {
+  if (busy) {
+    $('action-panel').innerHTML = '<div class="actions playback-actions"><button class="fold-button" disabled>フォールド</button><button class="secondary" disabled>チェック / コール</button><button class="primary" disabled>ベット / レイズ</button></div>';
+    return;
+  }
   if (game.done) {
     const realPots = game.payouts.filter(p => p.kind !== '未コール分の返却');
-    const description = realPots.map(p => `${p.kind}：${p.awards.map(a => `${a.name} ${a.amount}点${game.players[a.seat].hand_name ? '（' + game.players[a.seat].hand_name + '）' : ''}`).join(' / ')}`).join('。');
+    const description = realPots.map(p => `${p.kind}：${p.awards.map(a => `${seatLabel(game, a.seat)} ${a.amount}点${game.players[a.seat].hand_name ? '（' + game.players[a.seat].hand_name + '）' : ''}`).join(' / ')}`).join('。');
     const folded = game.players[0].folded;
-    const title = folded ? 'フォールド。相手の続きも確認できます。' : game.hero_net > 0 ? 'このハンドはプラス。' : game.hero_net === 0 ? 'このハンドは収支ゼロ。' : '次の判断につなげよう。';
+    const title = folded ? 'フォールド' : '収支';
     const saved = local.saved.some(s => s.id === `${local.run}:${game.hand_number}`);
-    $('action-panel').innerHTML = `<p class="result-title">${title} <span class="${game.hero_net >= 0 ? 'positive' : 'negative'}">${signed(game.hero_net)}点</span></p><p class="result-subtitle">${esc(description)}${game.rebuys.length ? '<br>開始時の補充：' + game.rebuys.map(r => `${esc(r.name)} ${r.amount}点`).join('、') : ''}</p><div class="result-actions"><button class="primary" id="next-hand">次のハンド</button><button class="secondary" id="save-hand" ${saved ? 'disabled' : ''}>${saved ? '保存済み' : 'このハンドを保存'}</button></div><p class="action-helper">勝敗だけで判断せず、履歴から当時の狙いを確認しましょう。次のハンドへ進む前に保存できます。</p>`;
-    $('next-hand').onclick = () => api('/api/next', {hand_number:game.hand_number, revision:game.revision});
+    $('action-panel').innerHTML = `<p class="result-title">${title} <span class="${game.hero_net >= 0 ? 'positive' : 'negative'}">${signed(game.hero_net)}点</span></p><p class="result-subtitle">${esc(description)}${game.rebuys.length ? '<br>開始時の補充：' + game.rebuys.map(r => `${esc(seatLabel(game, game.players.findIndex(p => p.name === r.name)))} ${r.amount}点`).join('、') : ''}</p><div class="result-actions"><button class="primary" id="next-hand">次のハンド</button><button class="secondary" id="save-hand" ${saved ? 'disabled' : ''}>${saved ? '保存済み' : '保存'}</button></div>`;
+    $('next-hand').onclick = () => api('/api/next', {hand_number:game.hand_number, revision:game.revision, practice_mode:practiceMode()});
     $('save-hand').onclick = saveHand;
     return;
   }
   const l = game.legal;
   if (!l) { $('action-panel').textContent = '進行中です…'; return; }
-  const callLabel = l.can_check ? 'チェック' : `コール ${l.to_call}点`;
+  const callLabel = l.can_check ? 'チェック' : `コール +${l.to_call}点${l.paid ? `（合計${l.paid + l.to_call}点）` : ''}`;
   const betLabel = l.current_bet ? 'レイズ' : 'ベット';
   $('action-panel').innerHTML = `<div class="action-title"><strong>どうプレイしますか？</strong><span>${game.players[0].position} · ${game.players[0].stack / 2}BB</span></div><div class="actions"><button class="fold-button" id="fold">フォールド</button><button class="secondary" id="call">${callLabel}</button><button class="primary" id="raise" ${!l.can_raise ? 'disabled' : ''}>${betLabel} ${l.raise_min}点</button></div>${l.can_raise ? `<div class="raise-controls"><label for="raise-range">合計額</label><input id="raise-range" type="range" min="${l.raise_min}" max="${l.raise_max}" value="${l.raise_min}" step="1" aria-label="ベット・レイズ後の合計額"><input id="raise-input" type="number" min="${l.raise_min}" max="${l.raise_max}" step="1" value="${l.raise_min}" aria-label="ベット・レイズ後の合計額を入力"><div class="presets"><button data-size="min">最小</button><button data-size="half">½ポット</button><button data-size="pot">ポット</button><button data-size="all">オールイン</button></div></div><p class="action-helper">${betLabel}額は「このストリートで支払う合計」です。現在${l.paid}点を支払い済み。${l.raise_min < l.full_raise_min ? '最小レイズに満たないため、オールインのみ選べます。' : ''}</p>` : '<p class="action-helper">相手が全員オールイン、または短いオールインでレイズ権が再開していないため、追加レイズはできません。</p>'}`;
   $('fold').onclick = () => action('fold');
@@ -108,38 +195,40 @@ function historyHTML(g, selectedIndex = -1) {
     const divider = h.street !== street ? `<div class="street-divider">${esc(h.street)}</div>` : '';
     street = h.street;
     const selectable = g.done && h.board !== undefined;
+    const recent = busy && !g.done && i === g.history.length - 1 ? ' newest-action' : '';
     const amount = h.action === 'レイズ' || h.action === 'ベット' ? `合計 ${h.target}点` : h.amount ? `${h.amount}点` : '';
-    const contents = `<span class="history-name ${h.seat === 0 ? 'hero' : ''}">${esc(h.name)}</span><span>${esc(h.action)}</span><span class="history-amount">${amount}</span>`;
-    return divider + (selectable ? `<button class="history-row selectable ${i === selectedIndex ? 'selected' : ''}" data-history="${i}" aria-pressed="${i === selectedIndex}">${contents}</button>` : `<div class="history-row">${contents}</div>`);
+    const contents = `<span class="history-name ${h.seat === 0 ? 'hero' : ''}">${esc(g.players[h.seat]?.position || h.position || '?')}${h.seat === 0 ? '<small class="history-hero">あなた</small>' : ''}</span><span>${esc(h.action)}${h.automatic ? '<small class="auto-label">自動</small>' : ''}</span><span class="history-amount">${amount}</span>`;
+    return divider + (selectable ? `<button class="history-row selectable ${i === selectedIndex ? 'selected' : ''}" data-history="${i}" aria-pressed="${i === selectedIndex}">${contents}</button>` : `<div class="history-row${recent}">${contents}</div>`);
   }).join('');
 }
 function renderHistory() {
   $('review-status').textContent = game?.done ? '復習できます' : game ? '対戦中' : '待機中';
-  $('review-intro').textContent = game?.done ? '行動を選ぶと、その時点の情報と判断記録を表示します。相手の手札は卓上で公開されています。' : '対戦中は履歴だけ。ハンド終了後に、相手の行動を選んで判断記録を読めます。';
+  $('review-intro').textContent = game?.done ? '行動を選ぶと判断記録を表示します。' : '';
+  $('review-intro').hidden = !game?.done;
   if (!game) {
-    $('history').innerHTML = '<div class="empty-history">まだ記録はありません。<br>最初のハンドを始めましょう。</div>';
-    $('decision').innerHTML = '<p class="muted">最初は「参加する手札」と「コールに必要な勝率」を意識するだけで十分です。</p>';
+    $('history').innerHTML = '<div class="empty-history">履歴はまだありません。</div>';
+    $('decision').innerHTML = '';
     return;
   }
   if (game.done && selected < 0) selected = game.history.findLastIndex(h => h.decision);
   $('history').innerHTML = historyHTML(game, selected);
   $('history').querySelectorAll('[data-history]').forEach(b => b.onclick = () => { const scroll = $('history').scrollTop; selected = Number(b.dataset.history); renderHistory(); $('history').scrollTop = scroll; });
   if (game.done && selected >= 0) $('decision').innerHTML = decisionHTML(game.history[selected]);
-  else $('decision').innerHTML = '<p class="muted">判断記録はハンド終了後に開きます。対戦中に相手の情報が見えることはありません。</p>';
+  else $('decision').innerHTML = '';
   if (!game.done) $('history').scrollTop = $('history').scrollHeight;
 }
-function decisionHTML(h) {
+function decisionHTML(h, g = game) {
   const d = h.decision;
   if (!d) {
     const eligible = h.eligible_pot_after_call ?? h.pot_before + h.to_call;
     const need = h.to_call ? `<div class="notice">この判断でコールするなら、必要勝率は ${h.to_call} ÷ ${eligible} ＝ <strong>${pct(h.required_equity)}</strong>。分母はコール後に自分が獲得対象となるポットです。未コールの超過分は含めません。</div>` : '<p class="muted">この場面では、相手に払ってほしい弱い手、降ろしたい強い手、チェックする利点を考えてみましょう。</p>';
     return `<h3>あなたの ${esc(h.action)}</h3><p>当時の場：${h.board.length ? esc(h.board.map(cardText).join(' ')) : 'まだカードは出ていません'}</p>${need}<p class="limitation">あなたの行動を自動採点していません。相手の実際の手札を知った後も、当時分かっていた情報で振り返りましょう。</p>`;
   }
-  return `<h3>${esc(h.name)}：${esc(d.purpose)}</h3><p class="mini-cards">手札 ${esc(d.known_hole.map(cardText).join(' '))}</p><p class="muted">当時の場：${d.known_board.length ? esc(d.known_board.map(cardText).join(' ')) : 'プリフロップ'}<br>${esc(d.position)} · 相手${d.opponents}人 · ${esc(d.style)}</p><p>${esc(d.reason)}</p><div class="decision-metrics"><div class="metric"><span>コールに必要な勝率</span><strong>${h.to_call ? pct(d.required_equity) : '支払いなし'}</strong></div><div class="metric"><span>参考勝率・48回試行</span><strong>${d.equity_estimate === null ? '算出なし' : '約' + pct(d.equity_estimate)}</strong></div></div>${d.features.flush_draw || d.features.straight_draw ? `<p class="muted">検出した改善の可能性：${[d.features.flush_draw ? 'フラッシュドロー' : '', d.features.straight_draw ? 'ストレートドロー' : ''].filter(Boolean).join('・')}。完成しても必ず勝つとは限りません。</p>` : ''}<p class="limitation">${esc(d.limitation)} 必要勝率はサイドポットの受取上限を補正しますが、参考勝率はポット別には推定していません。</p>`;
+  return `<h3>${esc(seatLabel(g, h.seat))}：${esc(d.purpose)}</h3><p class="mini-cards">手札 ${esc(d.known_hole.map(cardText).join(' '))}</p><p class="muted">当時の場：${d.known_board.length ? esc(d.known_board.map(cardText).join(' ')) : 'プリフロップ'}<br>${esc(d.position)} · 相手${d.opponents}人 · ${esc(d.style)}</p><p>${esc(d.reason)}</p><div class="decision-metrics"><div class="metric"><span>コールに必要な勝率</span><strong>${h.to_call ? pct(d.required_equity) : '支払いなし'}</strong></div><div class="metric"><span>参考勝率・48回試行</span><strong>${d.equity_estimate === null ? '算出なし' : '約' + pct(d.equity_estimate)}</strong></div></div>${d.features.flush_draw || d.features.straight_draw ? `<p class="muted">検出した改善の可能性：${[d.features.flush_draw ? 'フラッシュドロー' : '', d.features.straight_draw ? 'ストレートドロー' : ''].filter(Boolean).join('・')}。完成しても必ず勝つとは限りません。</p>` : ''}<p class="limitation">${esc(d.limitation)} 必要勝率はサイドポットの受取上限を補正しますが、参考勝率はポット別には推定していません。</p>`;
 }
 function renderHints() {
   $('hints').hidden = !hints; $('hints-toggle').setAttribute('aria-pressed', String(hints));
-  $('hints-toggle').textContent = hints ? '判断のヒントを隠す' : '判断のヒントを表示';
+  $('hints-toggle').textContent = hints ? 'ヒントを隠す' : 'ヒント';
   if (!hints) return;
   if (!game || game.done) { $('hints').textContent = '次のハンドでヒントを表示します。勝敗よりも、判断した時点での理由に注目しましょう。'; return; }
   const l = game.legal;
@@ -166,8 +255,8 @@ function openSaved(id) {
   savedId = id;
   const saved = local.saved.find(s => s.id === id); if (!saved) return;
   const g = saved.game;
-  $('saved-detail').innerHTML = `<div class="saved-review"><h3>HAND ${g.hand_number} · ${signed(g.hero_net)}点</h3><p>場：${esc(g.board.map(cardText).join(' ') || '全員フォールドで終了')}</p><p>${g.players.map(p => `${esc(p.name)}：${esc(p.hole.map(cardText).join(' '))}${p.folded ? '（フォールド）' : ''}`).join('<br>')}</p><div class="history" id="saved-history">${historyHTML(g)}</div><div class="decision" id="saved-decision">行動を選ぶと判断記録を表示します。</div><label for="saved-note">自分のメモ（自動保存）</label><textarea id="saved-note" maxlength="4000" placeholder="何が気になったか、次はどうしたいか">${esc(saved.note)}</textarea></div>`;
-  $('saved-history').querySelectorAll('[data-history]').forEach(b => b.onclick = () => { $('saved-decision').innerHTML = decisionHTML(g.history[Number(b.dataset.history)]); $('saved-history').querySelectorAll('button').forEach(x => x.classList.toggle('selected', x === b)); });
+  $('saved-detail').innerHTML = `<div class="saved-review"><h3>HAND ${g.hand_number} · ${signed(g.hero_net)}点</h3><p>場：${esc(g.board.map(cardText).join(' ') || '全員フォールドで終了')}</p><p>${g.players.map((p, i) => `${esc(seatLabel(g, i))}：${esc(p.hole.map(cardText).join(' '))}${p.folded ? '（フォールド）' : ''}`).join('<br>')}</p><div class="history" id="saved-history">${historyHTML(g)}</div><div class="decision" id="saved-decision">行動を選ぶと判断記録を表示します。</div><label for="saved-note">自分のメモ（自動保存）</label><textarea id="saved-note" maxlength="4000" placeholder="何が気になったか、次はどうしたいか">${esc(saved.note)}</textarea></div>`;
+  $('saved-history').querySelectorAll('[data-history]').forEach(b => b.onclick = () => { $('saved-decision').innerHTML = decisionHTML(g.history[Number(b.dataset.history)], g); $('saved-history').querySelectorAll('button').forEach(x => x.classList.toggle('selected', x === b)); });
   $('saved-note').oninput = e => { saved.note = e.target.value; persist(); };
   $('saved-detail').scrollIntoView({block:'nearest'});
 }
@@ -224,7 +313,13 @@ $('glossary-open').onclick = () => $('glossary-dialog').showModal();
 $('saved-open').onclick = () => { renderSaved(); $('saved-dialog').showModal(); };
 $('export-saved').onclick = exportSaved;
 $('new-open').onclick = () => $('settings-dialog').showModal();
-$('start').onclick = () => { const seats = Number($('seat-count').value); $('settings-dialog').close(); api('/api/new', {seats}); };
+$('start').onclick = () => { const seats = Number($('seat-count').value); $('settings-dialog').close(); api('/api/new', {seats, practice_mode:practiceMode()}); };
+$('postflop-only').onchange = e => { local.postflop = e.target.checked; persist(); renderMode(); };
 $('hints-toggle').onclick = () => { hints = !hints; renderHints(); };
+$('playback-speed').onchange = e => {
+  local.speed = Number(e.target.value); persist();
+  if (!local.speed) { skipRequested = true; releaseWait?.(); }
+};
+$('skip-playback').onclick = () => { skipRequested = true; releaseWait?.(); };
 document.querySelectorAll('.close-dialog').forEach(b => b.onclick = () => b.closest('dialog').close());
 render(); api('/api/state');

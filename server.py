@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from poker.engine import Game
 from poker.bots import run_until_human
+from poker.training import start_postflop, fresh_game
 
 ROOT = Path(__file__).resolve().parent / "web"
 SESSIONS = {}
@@ -61,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {"game": session["game"].snapshot() if session["game"] else None}, cookie)
             return
         routes = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-                  "/style.css": ("style.css", "text/css")}
+                  "/style.css": ("style.css", "text/css"),
+                  "/playback.js": ("playback.js", "text/javascript")}
         if path not in routes:
             self.reply(404, {"error": "ページがありません"})
             return
@@ -97,13 +99,21 @@ class Handler(BaseHTTPRequestHandler):
             session, cookie = self.session()
             try:
                 path = urlparse(self.path).path
+                frames = []
+                mode = data.get("practice_mode", "normal")
+                if mode not in ("normal", "postflop"):
+                    raise ValueError("練習モードが不正です")
                 if path == "/api/new":
                     seats = data.get("seats", 6)
                     if type(seats) is not int:
                         raise ValueError("人数が不正です")
                     game = Game(seats)
-                    game.start_hand()
-                    run_until_human(game)
+                    if mode == "postflop":
+                        game = start_postflop(game)
+                    else:
+                        game.start_hand()
+                    frames.append(game.snapshot())
+                    run_until_human(game, frames.append)
                     session["game"] = game
                 elif path in ("/api/next", "/api/action"):
                     game = session["game"]
@@ -114,13 +124,22 @@ class Handler(BaseHTTPRequestHandler):
                     if data.get("revision") != len(game.history):
                         raise ValueError("別の画面ですでに進行しています。画面を再読み込みしてください")
                     if path == "/api/next":
-                        game.start_hand()
+                        if not game.done:
+                            raise ValueError("現在のハンドを終了してから次へ進んでください")
+                        if mode == "postflop":
+                            game = start_postflop(game)
+                        else:
+                            if game.practice_mode == "postflop":
+                                game = fresh_game(game)
+                            game.start_hand()
+                        session["game"] = game
                     else:
                         game.act(0, data.get("action"), data.get("target"))
-                    run_until_human(game)
+                    frames.append(game.snapshot())
+                    run_until_human(game, frames.append)
                 else:
                     return self.reply(404, {"error": "操作がありません"}, cookie)
-                self.reply(200, {"game": session["game"].snapshot()}, cookie)
+                self.reply(200, {"game": session["game"].snapshot(), "frames": frames}, cookie)
             except ValueError as exc:
                 self.reply(400, {"error": str(exc)}, cookie)
             except Exception:

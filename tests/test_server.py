@@ -46,6 +46,9 @@ class ServerTests(unittest.TestCase):
 
     def test_http_game_and_revision_validation(self):
         status,result = self.request('/api/new',{"seats":6}); self.assertEqual(status,200)
+        self.assertTrue(result["frames"])
+        self.assertEqual(result["frames"][-1],result["game"])
+        self.assertEqual(len(result["frames"][0]["history"]),2)
         game = result["game"]
         first_payload = None
         for _ in range(80):
@@ -55,6 +58,15 @@ class ServerTests(unittest.TestCase):
                        "action":"check" if game["legal"]["can_check"] else "call"}
             if first_payload is None: first_payload = payload.copy()
             status,result = self.request('/api/action',payload); self.assertEqual(status,200,result)
+            frames = result["frames"]
+            self.assertEqual(frames[-1],result["game"])
+            self.assertEqual(len(frames[0]["history"]),game["revision"] + 1)
+            for previous,following in zip(frames,frames[1:]):
+                self.assertEqual(len(following["history"]),len(previous["history"]) + 1)
+            for frame in frames:
+                if not frame["done"]:
+                    self.assertTrue(all(not p["hole"] for p in frame["players"][1:]))
+                    self.assertTrue(all("decision" not in h for h in frame["history"]))
             game = result["game"]
         self.assertTrue(game["done"])
         self.assertTrue(all(len(p["hole"]) == 2 for p in game["players"]))
@@ -73,3 +85,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('/api/new',{"seats":3})[0],400)
         self.assertEqual(self.request('/api/new',{"seats":True})[0],400)
         self.assertEqual(self.request('/missing',{})[0],404)
+
+
+    def test_postflop_mode_and_switch_back(self):
+        status,result = self.request('/api/new',{"seats":6,"practice_mode":"postflop"})
+        self.assertEqual(status,200,result)
+        first = result["frames"][0]
+        self.assertEqual(first["street"],"フロップ")
+        self.assertEqual(first["practice_mode"],"postflop")
+        self.assertTrue(all(not p["hole"] for p in first["players"][1:]))
+        self.assertTrue(all("decision" not in h for h in first["history"]))
+        game = result["game"]
+        if not game["done"]:
+            status,result = self.request('/api/action',{"hand_number":game["hand_number"],"revision":game["revision"],"action":"fold"})
+            self.assertEqual(status,200,result)
+            game = result["game"]
+        self.assertTrue(game["done"])
+        status,result = self.request('/api/next',{"hand_number":game["hand_number"],"revision":game["revision"],"practice_mode":"normal"})
+        self.assertEqual(status,200,result)
+        self.assertEqual(result["frames"][0]["practice_mode"],"normal")
+        self.assertEqual(result["frames"][0]["street"],"プリフロップ")
+        self.assertTrue(all(p["stack"] + p["total_paid"] == 200 for p in result["frames"][0]["players"]))
+        self.assertEqual(result["game"]["hand_number"],2)
+        self.assertEqual(self.request('/api/new',{"practice_mode":"bogus"})[0],400)

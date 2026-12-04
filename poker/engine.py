@@ -42,6 +42,8 @@ class Game:
         self.current_bet = 0
         self.last_full_raise = 2
         self.pending = set()
+        self.practice_mode = "normal"
+        self.practice_info = None
 
     @property
     def pot(self):
@@ -74,7 +76,7 @@ class Game:
         for idx, amount, label in [(self.sb, 1, "SB"), (self.bb, 2, "BB")]:
             self._pay(idx, amount)
             self.players[idx].last_action = label
-            self.history.append({"street": STREETS[0], "seat": idx, "name": self.players[idx].name,
+            self.history.append({"street": STREETS[0], "seat": idx, "name": self.players[idx].name, "position": self.position(idx),
                                  "action": label, "amount": amount, "pot_before": self.pot - amount})
         self.pending = {i for i, p in enumerate(self.players) if p.stack > 0}
         self._advance(self.bb)
@@ -157,7 +159,7 @@ class Game:
         p.last_action = label + (f" {p.street_paid}" if action == "raise" else f" {paid}" if paid else "")
         if p.stack == 0 and not p.folded:
             p.last_action += "（オールイン）"
-        entry = {"street": STREETS[self.street], "seat": idx, "name": p.name,
+        entry = {"street": STREETS[self.street], "seat": idx, "name": p.name, "position": self.position(idx),
                  "action": label, "amount": paid, "target": p.street_paid,
                  "pot_before": before, "board": self.board[:],
                  "to_call": legal["to_call"],
@@ -250,7 +252,8 @@ class Game:
         return ["BTN", "SB", "BB", "UTG", "HJ", "CO"][(idx - self.dealer) % 6]
 
     def snapshot(self):
-        return {"hand_number": self.hand_number, "revision": len(self.history), "street": STREETS[self.street], "done": self.done,
+        return {"practice_mode": self.practice_mode, "practice_info": self.practice_info,
+                "hand_number": self.hand_number, "revision": len(self.history), "street": STREETS[self.street], "done": self.done,
                 "board": self.board[:], "pot": self.pot, "actor": self.actor,
                 "dealer": self.dealer, "legal": self.legal() if self.actor == 0 else None,
                 "hero_net": self.hero_net if self.done else None, "rebuys": self.rebuys,
@@ -270,5 +273,5 @@ class Game:
                 "seat": idx, "position": self.position(idx), "style": self.players[idx].style,
                 "street": self.street, "pot": self.pot, "legal": self.legal(idx),
                 "players": [{"stack": p.stack, "folded": p.folded,
-                             "street_paid": p.street_paid} for p in self.players],
+                             "street_paid": p.street_paid, "position": self.position(i)} for i, p in enumerate(self.players)],
                 "history": [{k: v for k, v in h.items() if k != "decision"} for h in self.history]}

@@ -1,6 +1,7 @@
 """Transparent, intentionally approximate opponents. This is not a GTO solver."""
 import random
 from .cards import evaluate, card_text
+from .preflop import choose_preflop
 
 
 def estimate_equity(hole, board, opponents, rng, samples=48):
@@ -18,16 +19,6 @@ def estimate_equity(hole, board, opponents, rng, samples=48):
         if own == best:
             points += 1 / (1 + sum(s == own for s in others))
     return points / samples
-
-
-def preflop_strength(hole):
-    high, low = sorted((c % 13 + 2 for c in hole), reverse=True)
-    if high == low:
-        return min(.99, .45 + high / 25)
-    suited = hole[0] // 13 == hole[1] // 13
-    gap = high - low
-    return min(.95, high / 14 * .45 + low / 14 * .2 + .06 * suited
-               + (.04 if gap == 1 else .02 if gap == 2 else 0) + (.08 if high == 14 else 0))
 
 
 def draw_features(hole, board):
@@ -48,28 +39,8 @@ def choose_action(view, rng=None):
     due, pot = legal["to_call"], view["pot"]
     required = legal["required_equity"]
     passive = "check" if legal["can_check"] else "call"
-    raises = sum(h.get("action") in ("レイズ", "ベット") for h in view["history"] if h["street"] == "プリフロップ")
-    threshold = .0
     if not board:
-        strength = preflop_strength(hole)
-        late = view["position"] in ("BTN", "BTN / SB", "CO")
-        threshold = (.49 if late else .61) if not raises else .67 + min(raises - 1, 2) * .06
-        threshold += .045 if style == "慎重" else -.075 if style == "参加多め" else -.015
-        if due > 12:
-            threshold += .065
-        if legal["can_check"]:
-            action = "raise" if strength > .78 and legal["can_raise"] else "check"
-        elif strength < threshold:
-            action = "fold"
-        elif legal["can_raise"] and (not raises or strength > .85 or (strength > .63 and rng.random() < .07)):
-            action = "raise"
-        else:
-            action = "call"
-        purpose = "バリュー／参加する範囲の調整" if action == "raise" else "参加ハンドの選別"
-        reason = (f"{view['position']}からの参加。手札の高さ・ペア・同じマーク・つながりを簡易スコアで評価し、"
-                  f"先行レイズ{raises}回と相手に払う額に応じて参加基準を調整しました。")
-        equity = None
-        features = {"hand_score": round(strength, 2), "entry_threshold": round(threshold, 2)}
+        return choose_preflop(view, rng)
     else:
         equity = estimate_equity(hole, board, opponents, rng)
         flush_draw, straight_draw = draw_features(hole, board)
@@ -100,11 +71,8 @@ def choose_action(view, rng=None):
         features = {"flush_draw": flush_draw, "straight_draw": straight_draw}
     target = None
     if action == "raise":
-        if not board:
-            target = 6 if legal["current_bet"] <= 2 else legal["current_bet"] * 3
-        else:
-            fraction = rng.choice([.4, .6, .8])
-            target = legal["current_bet"] + round((pot + due) * fraction)
+        fraction = rng.choice([.4, .6, .8])
+        target = legal["current_bet"] + round((pot + due) * fraction)
         target = max(legal["raise_min"], min(target, legal["raise_max"]))
     decision = {"purpose": purpose, "reason": reason, "style": style,
                 "known_hole": hole[:], "known_board": board[:],
@@ -116,7 +84,7 @@ def choose_action(view, rng=None):
     return action, target, decision
 
 
-def run_until_human(game):
+def run_until_human(game, on_step=None):
     rng = random.Random()
     for _ in range(250):
         if game.done or game.actor == 0:
@@ -124,4 +92,6 @@ def run_until_human(game):
         idx = game.actor
         action, target, decision = choose_action(game.public_for_bot(idx), rng)
         game.act(idx, action, target, decision)
+        if on_step:
+            on_step(game.snapshot())
     raise RuntimeError("自動進行の安全上限に達しました")
